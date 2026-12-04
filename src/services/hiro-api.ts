@@ -49,8 +49,10 @@ export interface AccountInfo {
 
 export interface StxBalance {
   balance: string;
-  total_sent: string;
-  total_received: string;
+  /** Not served by the v3 principals API; always undefined since the v3 migration. */
+  total_sent?: string;
+  /** Not served by the v3 principals API; always undefined since the v3 migration. */
+  total_received?: string;
   locked: string;
   lock_height: number;
   lock_tx_id: string;
@@ -60,8 +62,10 @@ export interface StxBalance {
 
 export interface TokenBalance {
   balance: string;
-  total_sent: string;
-  total_received: string;
+  /** Not served by the v3 principals API; always undefined since the v3 migration. */
+  total_sent?: string;
+  /** Not served by the v3 principals API; always undefined since the v3 migration. */
+  total_received?: string;
 }
 
 export interface FungibleTokenHolding {
@@ -80,8 +84,116 @@ export interface NonFungibleTokenHolding {
 export interface AccountBalances {
   stx: StxBalance;
   fungible_tokens: Record<string, TokenBalance>;
-  non_fungible_tokens: Record<string, { count: number; total_sent: number; total_received: number }>;
+  /**
+   * Not populated since the v3 migration: v3 lists NFT instances, not per-collection
+   * counts. Use getNftHoldings() for NFTs.
+   */
+  non_fungible_tokens?: Record<string, { count: number; total_sent: number; total_received: number }>;
 }
+
+// ----------------------------------------------------------------------------
+// Hiro v3 principal responses (/extended/v3/principals/{principal}/...)
+// https://docs.hiro.so/en/apis/stacks-blockchain-api/v1-to-v3-migration
+// ----------------------------------------------------------------------------
+
+export interface V3Page<T> {
+  limit: number;
+  total: number;
+  cursor: { next: string | null; previous: string | null; current: string | null };
+  results: T[];
+}
+
+export interface V3StxBalance {
+  balance: string;
+  available?: string;
+  locked: {
+    amount: string;
+    lock_tx_id: string;
+    stacks_lock_height: number;
+    burn_lock_height: number;
+    burn_unlock_height: number;
+    pox_version?: number;
+  } | null;
+  mempool: { estimated_balance: string; inbound: string; outbound: string } | null;
+}
+
+export interface V3NonceInfo {
+  next_nonce: number;
+  last_confirmed_nonce: number;
+  mempool: {
+    last_nonce: number | null;
+    pending_nonces: number[];
+    missing_nonces: number[];
+  } | null;
+}
+
+export interface V3PrincipalTransaction {
+  transaction: {
+    tx_id: string;
+    type: string;
+    status: string;
+    fee_rate: string;
+    sender: { address: string; nonce: number };
+    sponsor: { address: string; nonce: number } | null;
+    block?: { height: number; hash: string; time: number } | null;
+    bitcoin_block?: { height: number; time: number } | null;
+    receipt_time?: number;
+    receipt_time_iso?: string;
+    post_conditions?: unknown[];
+    result?: { hex: string; repr: string };
+  };
+  involvement: string;
+}
+
+/** Map a v3 STX balance onto the v1 shape callers already read. */
+export function stxBalanceFromV3(v3: V3StxBalance): StxBalance {
+  return {
+    balance: v3.balance,
+    locked: v3.locked?.amount ?? "0",
+    lock_height: v3.locked?.stacks_lock_height ?? 0,
+    lock_tx_id: v3.locked?.lock_tx_id ?? "",
+    burnchain_lock_height: v3.locked?.burn_lock_height ?? 0,
+    burnchain_unlock_height: v3.locked?.burn_unlock_height ?? 0,
+  };
+}
+
+/** Map v3 nonces onto the v1 shape callers already read. */
+export function nonceInfoFromV3(v3: V3NonceInfo): NonceInfo {
+  return {
+    possible_next_nonce: v3.next_nonce,
+    last_executed_tx_nonce: v3.last_confirmed_nonce,
+    last_mempool_tx_nonce: v3.mempool?.last_nonce ?? null,
+    detected_mempool_nonces: v3.mempool?.pending_nonces ?? [],
+    detected_missing_nonces: v3.mempool?.missing_nonces ?? [],
+  };
+}
+
+/** Map a v3 principal transaction row onto the v1 Transaction shape. */
+export function transactionFromV3(row: V3PrincipalTransaction): Transaction {
+  const tx = row.transaction;
+  return {
+    tx_id: tx.tx_id,
+    nonce: tx.sender.nonce,
+    fee_rate: tx.fee_rate,
+    sender_address: tx.sender.address,
+    sponsored: tx.sponsor !== null,
+    post_condition_mode: "",
+    post_conditions: tx.post_conditions ?? [],
+    anchor_mode: "",
+    tx_status: tx.status,
+    receipt_time: tx.receipt_time ?? tx.block?.time ?? 0,
+    receipt_time_iso: tx.receipt_time_iso ?? "",
+    tx_type: tx.type,
+    block_hash: tx.block?.hash,
+    block_height: tx.block?.height,
+    burn_block_time: tx.bitcoin_block?.time,
+    canonical: true,
+    tx_result: tx.result,
+  };
+}
+
+/** Upper bound on cursor pages walked per call, so a bad cursor cannot loop forever. */
+const V3_MAX_PAGES = 50;
 
 export interface Transaction {
   tx_id: string;
@@ -424,25 +536,87 @@ export class HiroApiService {
     return this.fetch<AccountInfo>(`/v2/accounts/${address}`);
   }
 
+  /**
+   * Walk a v3 cursor-paginated list until cursor.next is null (or `max` items).
+   * Returns the collected rows and the `total` reported by the first page.
+   */
+  private async fetchV3Pages<T>(
+    path: string,
+    pageSize: number,
+    max: number = Infinity
+  ): Promise<{ total: number; results: T[] }> {
+    const results: T[] = [];
+    let total = 0;
+    let cursor: string | null = null;
+    const seen = new Set<string>();
+    for (let page = 0; page < V3_MAX_PAGES; page++) {
+      const params = new URLSearchParams({ limit: String(pageSize) });
+      if (cursor) params.set("cursor", cursor);
+      const res: V3Page<T> = await this.fetch<V3Page<T>>(`${path}?${params.toString()}`);
+      if (page === 0) total = res.total;
+      results.push(...res.results);
+      cursor = res.cursor?.next ?? null;
+      if (!cursor || results.length >= max || seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+    return { total, results };
+  }
+
   async getStxBalance(address: string): Promise<StxBalance> {
-    return this.fetch<StxBalance>(`/extended/v1/address/${address}/stx`);
+    const v3 = await this.fetch<V3StxBalance>(
+      `/extended/v3/principals/${address}/balances/stx`
+    );
+    return stxBalanceFromV3(v3);
   }
 
+  /** Every fungible token the principal holds, following the v3 cursor to the end. */
+  async getFungibleTokenBalances(address: string): Promise<FungibleTokenHolding[]> {
+    const { results } = await this.fetchV3Pages<FungibleTokenHolding>(
+      `/extended/v3/principals/${address}/balances/ft`,
+      200
+    );
+    return results;
+  }
+
+  /**
+   * STX + fungible token balances in the v1 shape, built from v3
+   * /balances/stx and /balances/ft (all pages).
+   */
   async getAccountBalances(address: string): Promise<AccountBalances> {
-    return this.fetch<AccountBalances>(`/extended/v1/address/${address}/balances`);
+    const [stx, ft] = await Promise.all([
+      this.getStxBalance(address),
+      this.getFungibleTokenBalances(address),
+    ]);
+    const fungible_tokens: Record<string, TokenBalance> = {};
+    for (const t of ft) {
+      fungible_tokens[t.asset_identifier] = { balance: t.balance };
+    }
+    return { stx, fungible_tokens };
   }
 
+  /**
+   * Account transactions via v3 /principals/{principal}/transactions.
+   * v3 has no offset, so an offset is emulated by walking the cursor.
+   * The v3 principal route ignores `type`, so the unused v1 `type` option was dropped.
+   */
   async getAccountTransactions(
     address: string,
-    options?: { limit?: number; offset?: number; type?: string[] }
+    options?: { limit?: number; offset?: number }
   ): Promise<{ limit: number; offset: number; total: number; results: Transaction[] }> {
-    const params = new URLSearchParams();
-    if (options?.limit) params.set("limit", options.limit.toString());
-    if (options?.offset) params.set("offset", options.offset.toString());
-    if (options?.type) options.type.forEach((t) => params.append("type", t));
-
-    const query = params.toString() ? `?${params.toString()}` : "";
-    return this.fetch(`/extended/v1/address/${address}/transactions${query}`);
+    const limit = options?.limit ?? 20;
+    const offset = options?.offset ?? 0;
+    const pageSize = Math.min(Math.max(offset + limit, 1), 50);
+    const { total, results } = await this.fetchV3Pages<V3PrincipalTransaction>(
+      `/extended/v3/principals/${address}/transactions`,
+      pageSize,
+      offset + limit
+    );
+    return {
+      limit,
+      offset,
+      total,
+      results: results.slice(offset, offset + limit).map(transactionFromV3),
+    };
   }
 
   async getAccountNonce(address: string): Promise<number> {
@@ -451,7 +625,8 @@ export class HiroApiService {
   }
 
   async getNonceInfo(address: string): Promise<NonceInfo> {
-    return this.fetch<NonceInfo>(`/extended/v1/address/${address}/nonces`);
+    const v3 = await this.fetch<V3NonceInfo>(`/extended/v3/principals/${address}/nonces`);
+    return nonceInfoFromV3(v3);
   }
 
   // ==========================================================================
@@ -459,14 +634,11 @@ export class HiroApiService {
   // ==========================================================================
 
   async getTokenBalance(address: string, contractId: string): Promise<string> {
-    const balances = await this.getAccountBalances(address);
-    const tokenKey = Object.keys(balances.fungible_tokens).find(
-      (key) => key.startsWith(contractId + "::") || key === contractId
+    const tokens = await this.getFungibleTokenBalances(address);
+    const token = tokens.find(
+      (t) => t.asset_identifier.startsWith(contractId + "::") || t.asset_identifier === contractId
     );
-    if (!tokenKey) {
-      return "0";
-    }
-    return balances.fungible_tokens[tokenKey].balance;
+    return token ? token.balance : "0";
   }
 
   async getTokenMetadata(contractId: string): Promise<TokenMetadata | null> {
@@ -491,11 +663,7 @@ export class HiroApiService {
   }
 
   async getUserTokens(address: string): Promise<FungibleTokenHolding[]> {
-    const balances = await this.getAccountBalances(address);
-    return Object.entries(balances.fungible_tokens).map(([asset_identifier, data]) => ({
-      asset_identifier,
-      balance: data.balance,
-    }));
+    return this.getFungibleTokenBalances(address);
   }
 
   // ==========================================================================
@@ -706,8 +874,9 @@ export class HiroApiService {
     return this.fetch<PoxInfo>("/v2/pox");
   }
 
+  /** Inbound STX transfers (v3 /transfers/stx/inbound, first page, raw v3 shape). */
   async getStackerInfo(address: string): Promise<unknown> {
-    return this.fetch(`/extended/v1/address/${address}/stx_inbound`);
+    return this.fetch(`/extended/v3/principals/${address}/transfers/stx/inbound`);
   }
 
   // ==========================================================================
